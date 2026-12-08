@@ -7,11 +7,54 @@ local event_handlers = require "event_handlers"
 
 local FIELDS = require "fields"
 
--- "Add by IP" device: created once by a scan and kept (so later scans add
--- nothing); entering or changing the IP address in its settings adds the
--- device found there, one the broadcast can't reach.
-local ADD_BY_IP_DNI = "tplink-add-by-ip"
+-- "Add another device" (the button on every device): creates a temporary
+-- "New TP-Link device (set IP)" device. Entering an IP address in its
+-- settings adds the device found there (one the broadcast can't reach) and
+-- removes the temporary device.
+local ADD_DNI_PREFIX = "tplink-add-"
 local ADD_BY_IP_PROFILE = "tplink.add-by-ip.v1"
+local ADD_ANOTHER_CAP = capabilities["aboutisland47519.addAnotherDevice"]
+local APPLIED_PROFILE = "applied_profile"
+
+local function is_add_device(device)
+  return (device.device_network_id or ""):sub(1, #ADD_DNI_PREFIX) == ADD_DNI_PREFIX
+end
+
+-- The profile for a TP-Link device: by type, with or without the
+-- "Add another device" button.
+local function profile_for(tplink_obj, hide_add)
+  local base = "tplink.plug"
+  if tplink_obj.is_bulb() then
+    base = "tplink.dimmer"
+    if tplink_obj.is_color_temp then
+      base = "tplink.ct.blub"
+    end
+    if tplink_obj.is_color then
+      base = "tplink.rgbw.blub"
+    end
+  elseif tplink_obj.is_switch() then
+    if tplink_obj.is_energy_meter then
+      base = "tplink.energy.plug"
+    elseif tplink_obj.is_dimmable then
+      base = "tplink.dimmer.switch"
+    end
+  end
+  return base .. (hide_add and "-noadd" or "") .. ".v2"
+end
+
+-- Moves a device to its current profile once its type is known.
+local function ensure_profile(device)
+  local tplink_obj = device:get_field(FIELDS.TPLINK_OBJECT)
+  if not tplink_obj then
+    return
+  end
+  local target = profile_for(tplink_obj, device.preferences and device.preferences.hideAddDevice)
+  if device:get_field(APPLIED_PROFILE) ~= target then
+    log.info("Switching " .. device.label .. " to profile " .. target)
+    device:try_update_metadata({profile = target})
+    device:set_field(APPLIED_PROFILE, target, {persist = true})
+  end
+end
 
 -- The optional "IP Address" preference: a valid IPv4 address, or nil. Set it
 -- for a device the hub's broadcast can't reach (e.g. on another VLAN). A
@@ -58,6 +101,7 @@ local function discover(driver, discovery_active, ip)
       elseif device then
         -- TODO update vendorName from label
         device:set_field(FIELDS.TPLINK_OBJECT, tplink_obj)
+        ensure_profile(device)
       elseif discovery_active then
         log.info(
           "Discovered new TP-Link device - Name: " ..
@@ -69,22 +113,7 @@ local function discover(driver, discovery_active, ip)
                       ":" .. tplink_obj.port .. " Type: " .. tplink_obj.type .. " Model: " .. tplink_obj.model
         )
 
-        local profile_ref = "tplink.plug.v1"
-        if tplink_obj.is_bulb() then
-          profile_ref = "tplink.dimmer.v1"
-          if tplink_obj.is_color_temp then
-            profile_ref = "tplink.ct.blub.v1"
-          end
-          if tplink_obj.is_color then
-            profile_ref = "tplink.rgbw.blub.v1"
-          end
-        elseif tplink_obj.is_switch() then
-          if tplink_obj.is_energy_meter then
-            profile_ref = "tplink.energy.plug.v1"
-          elseif tplink_obj.is_dimmable then
-            profile_ref = "tplink.dimmer.switch.v1"
-          end
-        end
+        local profile_ref = profile_for(tplink_obj, false)
 
         local metadata = {
           type = "LAN",
@@ -186,23 +215,6 @@ end
 
 local function discovery(driver, opts, should_continue)
   log.info("Starting TP-Link Discovery")
-  local have_placeholder = false
-  for _, device in pairs(driver:get_devices()) do
-    if device.device_network_id == ADD_BY_IP_DNI then
-      have_placeholder = true
-    end
-  end
-  if not have_placeholder then
-    driver:try_create_device({
-      type = "LAN",
-      device_network_id = ADD_BY_IP_DNI,
-      label = "Add TP-Link device by IP",
-      profile = ADD_BY_IP_PROFILE,
-      manufacturer = "TP-Link Kasa Home",
-      model = "Add by IP",
-      vendor_provided_label = "Add TP-Link device by IP"
-    })
-  end
   while should_continue() do
     discover(driver, true)
   end
@@ -211,7 +223,7 @@ end
 
 local function device_init(driver, device)
   log.info("[" .. device.id .. "] Initializing TP-Link device: " .. device.label)
-  if device.device_network_id == ADD_BY_IP_DNI then
+  if is_add_device(device) then
     device:online()
     return
   end
@@ -241,19 +253,39 @@ local function add_by_ip(driver, placeholder)
   end
   log.info("Add by IP: looking for a TP-Link device at " .. ip)
   if discover(driver, true, ip) > 0 then
-    log.info("Add by IP: found a TP-Link device at " .. ip)
+    log.info("Add by IP: found a TP-Link device at " .. ip .. "; removing " .. placeholder.label)
+    if type(driver.try_delete_device) == "function" then
+      driver:try_delete_device(placeholder.id)
+    end
   else
     log.warn("Add by IP: no TP-Link device answered at " .. ip .. " (check the address and that UDP 9999 is allowed)")
   end
 end
 
+local function add_another(driver, device, command)
+  local dni = ADD_DNI_PREFIX .. os.time() .. "-" .. math.random(1000, 9999)
+  log.info("Add another device: creating " .. dni)
+  driver:try_create_device({
+    type = "LAN",
+    device_network_id = dni,
+    label = "New TP-Link device (set IP)",
+    profile = ADD_BY_IP_PROFILE,
+    manufacturer = "TP-Link Kasa Home",
+    model = "Add by IP",
+    vendor_provided_label = "New TP-Link device (set IP)"
+  })
+end
+
 local function device_info_changed(driver, device, event, args)
   local old = args and args.old_st_store and args.old_st_store.preferences or {}
   local new = device.preferences or {}
+  if old.hideAddDevice ~= new.hideAddDevice and not is_add_device(device) then
+    ensure_profile(device)
+  end
   if old.ipAddress == new.ipAddress then
     return
   end
-  if device.device_network_id == ADD_BY_IP_DNI then
+  if is_add_device(device) then
     add_by_ip(driver, device)
     return
   end
@@ -277,7 +309,7 @@ end
 local function device_removed(driver, device)
   --NOTE: Polling timer is on device thread. Timer will be automatically cleaned up.
   log.info("[" .. device.id .. "] Removing TP-Link device: " .. device.label)
-  if device.device_network_id == ADD_BY_IP_DNI then
+  if is_add_device(device) then
     return
   end
   driver.device_dni_map[device.device_network_id] = nil
@@ -306,6 +338,9 @@ local tplink_driver =
       },
       [capabilities.colorTemperature.ID] = {
         [capabilities.colorTemperature.commands.setColorTemperature.NAME] = command_handlers.handle_set_color_temp
+      },
+      [ADD_ANOTHER_CAP.ID] = {
+        [ADD_ANOTHER_CAP.commands.push.NAME] = add_another
       }
     },
     lifecycle_handlers = {
