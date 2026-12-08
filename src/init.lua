@@ -7,13 +7,45 @@ local event_handlers = require "event_handlers"
 
 local FIELDS = require "fields"
 
-local function discover(driver, discovery_active)
+-- The optional "IP Address" preference: a valid IPv4 address, or nil. Set it
+-- for a device the hub's broadcast can't reach (e.g. on another VLAN).
+local function manual_ip(device)
+  local ip = device.preferences and device.preferences.ipAddress
+  if type(ip) ~= "string" then
+    return nil
+  end
+  ip = ip:match("^%s*(.-)%s*$")
+  local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+  if not a then
+    if ip ~= "" then
+      log.warn("Ignoring invalid IP Address setting for " .. device.label .. ": " .. ip)
+    end
+    return nil
+  end
+  for _, part in ipairs({a, b, c, d}) do
+    if tonumber(part) > 255 then
+      log.warn("Ignoring invalid IP Address setting for " .. device.label .. ": " .. ip)
+      return nil
+    end
+  end
+  return ip
+end
+
+-- `ip` (optional): query that address instead of broadcasting.
+local function discover(driver, discovery_active, ip)
   tplink.discovery.discover(
     5,
     function(tplink_obj)
+      if tplink_obj == nil then
+        return
+      end
       log.debug("found TP-Link device (" .. tplink_obj.alias .. ") with IP: " .. tplink_obj.ipv4)
       local device = driver.device_dni_map[tplink_obj.id]
-      if device then
+      local configured = device and manual_ip(device)
+      if device and configured and tplink_obj.ipv4 ~= configured then
+        -- A device with an IP Address setting is only used at that address.
+        log.debug("Ignoring " .. device.label .. " at " .. tplink_obj.ipv4 .. "; its IP Address setting is " .. configured)
+      elseif device then
         -- TODO update vendorName from label
         device:set_field(FIELDS.TPLINK_OBJECT, tplink_obj)
       elseif discovery_active then
@@ -56,7 +88,8 @@ local function discover(driver, discovery_active)
 
         driver:try_create_device(metadata)
       end
-    end
+    end,
+    ip
   )
 end
 
@@ -148,13 +181,34 @@ local function device_init(driver, device)
   log.info("[" .. device.id .. "] Initializing TP-Link device: " .. device.label)
   driver.device_dni_map[device.device_network_id] = device
 
-  local tplink_obj = device:get_field(FIELDS.TPLINK_OBJECT)
-  if tplink_obj == nil then
+  local ip = manual_ip(device)
+  if ip then
+    log.info("Looking for " .. device.label .. " at its IP Address setting " .. ip)
+    discover(driver, false, ip)
+  elseif device:get_field(FIELDS.TPLINK_OBJECT) == nil then
     log.warn("No TP-Link device object found for " .. device.label .. ". Starting discovery...")
     discover(driver, false)
   end
 
   start_poll(device)
+end
+
+local function device_info_changed(driver, device, event, args)
+  local old = args and args.old_st_store and args.old_st_store.preferences or {}
+  local new = device.preferences or {}
+  if old.ipAddress == new.ipAddress then
+    return
+  end
+  -- A changed IP Address setting: forget the old address and look again.
+  device:set_field(FIELDS.TPLINK_OBJECT, nil)
+  local ip = manual_ip(device)
+  if ip then
+    log.info("IP Address setting for " .. device.label .. " changed to " .. ip)
+    discover(driver, false, ip)
+  else
+    log.info("IP Address setting for " .. device.label .. " cleared; finding it by broadcast")
+    discover(driver, false)
+  end
 end
 
 local function device_added(driver, device)
@@ -193,18 +247,30 @@ local tplink_driver =
         [capabilities.colorTemperature.commands.setColorTemperature.NAME] = command_handlers.handle_set_color_temp
       }
     },
-    lifecycle_handlers = {init = device_init, added = device_added, removed = device_removed},
+    lifecycle_handlers = {
+      init = device_init,
+      added = device_added,
+      removed = device_removed,
+      infoChanged = device_info_changed
+    },
     device_dni_map = {}
   }
 )
 
 function tplink_driver:device_health_check()
   log.debug("Performing periodic device health check")
+  local broadcast = false
   for id, device in pairs(self.device_cache) do
     if device:get_field(FIELDS.ONLINE) == false then
-      log.info("[" .. device.id .. "] Found offline TP-Link device, sending discovery message")
-      discover(self, false)
-      break
+      local ip = manual_ip(device)
+      if ip then
+        log.info("[" .. device.id .. "] Found offline TP-Link device, querying its IP Address setting " .. ip)
+        discover(self, false, ip)
+      elseif not broadcast then
+        log.info("[" .. device.id .. "] Found offline TP-Link device, sending discovery message")
+        discover(self, false)
+        broadcast = true
+      end
     end
   end
 end
