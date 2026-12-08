@@ -7,9 +7,9 @@ local event_handlers = require "event_handlers"
 
 local FIELDS = require "fields"
 
--- "Add by IP" placeholder: created once by a scan; entering an IP address
--- in its settings adds the device found there (one the broadcast can't
--- reach) and removes the placeholder.
+-- "Add by IP" device: created once by a scan and kept (so later scans add
+-- nothing); entering or changing the IP address in its settings adds the
+-- device found there, one the broadcast can't reach.
 local ADD_BY_IP_DNI = "tplink-add-by-ip"
 local ADD_BY_IP_PROFILE = "tplink.add-by-ip.v1"
 
@@ -196,11 +196,11 @@ local function discovery(driver, opts, should_continue)
     driver:try_create_device({
       type = "LAN",
       device_network_id = ADD_BY_IP_DNI,
-      label = "TP-Link device (set IP)",
+      label = "Add TP-Link device by IP",
       profile = ADD_BY_IP_PROFILE,
       manufacturer = "TP-Link Kasa Home",
       model = "Add by IP",
-      vendor_provided_label = "TP-Link device (set IP)"
+      vendor_provided_label = "Add TP-Link device by IP"
     })
   end
   while should_continue() do
@@ -241,10 +241,7 @@ local function add_by_ip(driver, placeholder)
   end
   log.info("Add by IP: looking for a TP-Link device at " .. ip)
   if discover(driver, true, ip) > 0 then
-    log.info("Add by IP: found a TP-Link device at " .. ip .. "; removing the placeholder")
-    if type(driver.try_delete_device) == "function" then
-      driver:try_delete_device(placeholder.id)
-    end
+    log.info("Add by IP: found a TP-Link device at " .. ip)
   else
     log.warn("Add by IP: no TP-Link device answered at " .. ip .. " (check the address and that UDP 9999 is allowed)")
   end
