@@ -1,0 +1,16 @@
+name: tplink.add-by-ip.v1
+components:
+- id: main
+  capabilities:
+  - id: refresh
+    version: 1
+  categories:
+  - name: Others
+preferences:
+- name: ipAddress
+  title: IP Address
+  description: Enter the IP address of a TP-Link Kasa device on a different network (VLAN) from the hub. The driver adds it as its own device, then removes this placeholder.
+  required: false
+  preferenceType: string
+  definition:
+    stringType: text

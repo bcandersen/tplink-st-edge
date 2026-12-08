@@ -7,12 +7,19 @@ local event_handlers = require "event_handlers"
 
 local FIELDS = require "fields"
 
+-- "Add by IP" placeholder: created once by a scan; entering an IP address
+-- in its settings adds the device found there (one the broadcast can't
+-- reach) and removes the placeholder.
+local ADD_BY_IP_DNI = "tplink-add-by-ip"
+local ADD_BY_IP_PROFILE = "tplink.add-by-ip.v1"
+
 -- The optional "IP Address" preference: a valid IPv4 address, or nil. Set it
--- for a device the hub's broadcast can't reach (e.g. on another VLAN).
+-- for a device the hub's broadcast can't reach (e.g. on another VLAN). A
+-- device added by IP remembers that address when the setting is blank.
 local function manual_ip(device)
   local ip = device.preferences and device.preferences.ipAddress
-  if type(ip) ~= "string" then
-    return nil
+  if type(ip) ~= "string" or ip:match("^%s*$") then
+    return device:get_field(FIELDS.ADDED_IP)
   end
   ip = ip:match("^%s*(.-)%s*$")
   local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
@@ -31,14 +38,17 @@ local function manual_ip(device)
   return ip
 end
 
--- `ip` (optional): query that address instead of broadcasting.
+-- `ip` (optional): query that address instead of broadcasting. Returns the
+-- number of TP-Link devices that answered.
 local function discover(driver, discovery_active, ip)
+  local answered = 0
   tplink.discovery.discover(
     5,
     function(tplink_obj)
       if tplink_obj == nil then
         return
       end
+      answered = answered + 1
       log.debug("found TP-Link device (" .. tplink_obj.alias .. ") with IP: " .. tplink_obj.ipv4)
       local device = driver.device_dni_map[tplink_obj.id]
       local configured = device and manual_ip(device)
@@ -86,11 +96,16 @@ local function discover(driver, discovery_active, ip)
           vendor_provided_label = tplink_obj.alias
         }
 
+        if ip then
+          -- Remembered by the new device at init (see device_init).
+          driver.pending_ips[tplink_obj.id] = ip
+        end
         driver:try_create_device(metadata)
       end
     end,
     ip
   )
+  return answered
 end
 
 local function update_state(driver, device)
@@ -171,6 +186,23 @@ end
 
 local function discovery(driver, opts, should_continue)
   log.info("Starting TP-Link Discovery")
+  local have_placeholder = false
+  for _, device in pairs(driver:get_devices()) do
+    if device.device_network_id == ADD_BY_IP_DNI then
+      have_placeholder = true
+    end
+  end
+  if not have_placeholder then
+    driver:try_create_device({
+      type = "LAN",
+      device_network_id = ADD_BY_IP_DNI,
+      label = "TP-Link device (set IP)",
+      profile = ADD_BY_IP_PROFILE,
+      manufacturer = "TP-Link Kasa Home",
+      model = "Add by IP",
+      vendor_provided_label = "TP-Link device (set IP)"
+    })
+  end
   while should_continue() do
     discover(driver, true)
   end
@@ -179,7 +211,16 @@ end
 
 local function device_init(driver, device)
   log.info("[" .. device.id .. "] Initializing TP-Link device: " .. device.label)
+  if device.device_network_id == ADD_BY_IP_DNI then
+    device:online()
+    return
+  end
   driver.device_dni_map[device.device_network_id] = device
+  local pending = driver.pending_ips[device.device_network_id]
+  if pending then
+    device:set_field(FIELDS.ADDED_IP, pending, {persist = true})
+    driver.pending_ips[device.device_network_id] = nil
+  end
 
   local ip = manual_ip(device)
   if ip then
@@ -193,10 +234,30 @@ local function device_init(driver, device)
   start_poll(device)
 end
 
+local function add_by_ip(driver, placeholder)
+  local ip = manual_ip(placeholder)
+  if not ip then
+    return
+  end
+  log.info("Add by IP: looking for a TP-Link device at " .. ip)
+  if discover(driver, true, ip) > 0 then
+    log.info("Add by IP: found a TP-Link device at " .. ip .. "; removing the placeholder")
+    if type(driver.try_delete_device) == "function" then
+      driver:try_delete_device(placeholder.id)
+    end
+  else
+    log.warn("Add by IP: no TP-Link device answered at " .. ip .. " (check the address and that UDP 9999 is allowed)")
+  end
+end
+
 local function device_info_changed(driver, device, event, args)
   local old = args and args.old_st_store and args.old_st_store.preferences or {}
   local new = device.preferences or {}
   if old.ipAddress == new.ipAddress then
+    return
+  end
+  if device.device_network_id == ADD_BY_IP_DNI then
+    add_by_ip(driver, device)
     return
   end
   -- A changed IP Address setting: forget the old address and look again.
@@ -219,6 +280,9 @@ end
 local function device_removed(driver, device)
   --NOTE: Polling timer is on device thread. Timer will be automatically cleaned up.
   log.info("[" .. device.id .. "] Removing TP-Link device: " .. device.label)
+  if device.device_network_id == ADD_BY_IP_DNI then
+    return
+  end
   driver.device_dni_map[device.device_network_id] = nil
 end
 
@@ -253,7 +317,8 @@ local tplink_driver =
       removed = device_removed,
       infoChanged = device_info_changed
     },
-    device_dni_map = {}
+    device_dni_map = {},
+    pending_ips = {}
   }
 )
 
