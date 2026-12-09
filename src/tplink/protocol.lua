@@ -102,18 +102,25 @@ local function send_udp(cmd, ip, port, timeout)
   end
 end
 
-local function send_broadcast_cmd(cmd, port, timeout, callback)
+-- Sends a discovery command to `ip` (the broadcast address when nil) and
+-- passes every reply to `callback` until the timeout. A unicast address
+-- reaches a device on another subnet or VLAN, where a broadcast doesn't.
+local function send_discovery_cmd(cmd, ip, port, timeout, callback)
   local enc_cmd = encrypt(cmd, "udp") -- nil check
+  local target = ip or "255.255.255.255"
 
   local sock = socket.udp()
   sock:settimeout(timeout)
   sock:setsockname("0.0.0.0", 0)
-  sock:setoption("broadcast", true)
+  if target == "255.255.255.255" then
+    sock:setoption("broadcast", true)
+  end
 
   --TODO TIMEOUT DECREASE
-  local res, err = sock:sendto(enc_cmd, "255.255.255.255", port)
+  local res, err = sock:sendto(enc_cmd, target, port)
   if res == nil then
     log.info("UDP sendto err: " .. err)
+    sock:close()
     return
   else
     while true do
@@ -124,10 +131,17 @@ local function send_broadcast_cmd(cmd, port, timeout, callback)
       else
         local dec_data = decrypt(data, "udp")
         callback(dec_data, ip_or_err, port)
+        if ip and ip_or_err == ip then
+          break -- a direct query has its one reply: don't wait out the timeout
+        end
       end
     end
   end
   sock:close()
+end
+
+local function send_broadcast_cmd(cmd, port, timeout, callback)
+  send_discovery_cmd(cmd, nil, port, timeout, callback)
 end
 
 local function send_cmd(cmd, ip, port, protocol, timeout)
@@ -142,5 +156,6 @@ end
 
 return {
   send_cmd = send_cmd,
-  send_broadcast_cmd = send_broadcast_cmd
+  send_broadcast_cmd = send_broadcast_cmd,
+  send_discovery_cmd = send_discovery_cmd
 }

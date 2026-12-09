@@ -10,7 +10,8 @@ local utilities = require "tplink.utilities"
 local json = require "dkjson"
 local log = require "log"
 
-local function discover(timeout, callback)
+-- `ip` (optional): query that one address instead of broadcasting.
+local function discover(timeout, callback, ip)
   local broadcast_cb = function(resp, ip_or_err, port)
     if resp == nil then
       if ip_or_err ~= "timeout" then
@@ -56,7 +57,7 @@ local function discover(timeout, callback)
     end
   end
 
-  protocol.send_broadcast_cmd('{"system":{"get_sysinfo":{}}}', 9999, timeout, broadcast_cb)
+  protocol.send_discovery_cmd('{"system":{"get_sysinfo":{}}}', ip, 9999, timeout, broadcast_cb)
 end
 
 return {
