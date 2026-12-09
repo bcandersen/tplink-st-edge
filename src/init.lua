@@ -81,7 +81,9 @@ end
 -- device added by IP remembers that address when the setting is blank.
 local function manual_ip(device)
   local ip = device.preferences and device.preferences.ipAddress
-  if type(ip) ~= "string" or ip:match("^%s*$") then
+  -- An unset text preference can arrive as the text "null" (the app shows
+  -- it that way too): blank, like a missing or empty value.
+  if type(ip) ~= "string" or ip:match("^%s*$") or ip:match("^%s*null%s*$") then
     return device:get_field(FIELDS.ADDED_IP)
   end
   ip = ip:match("^%s*(.-)%s*$")
@@ -120,7 +122,7 @@ local function discover(driver, discovery_active, ip)
       local device = driver.device_dni_map[tplink_obj.id]
       local configured = device and manual_ip(device)
       local pref = device and device.preferences and device.preferences.ipAddress
-      local has_pref = type(pref) == "string" and not pref:match("^%s*$")
+      local has_pref = type(pref) == "string" and not pref:match("^%s*$") and not pref:match("^%s*null%s*$")
       if device and ip and discovery_active and configured ~= ip and not has_pref then
         -- Added by IP, but already a device here (e.g. found by broadcast
         -- before it moved to another network): it remembers this address.
