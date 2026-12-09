@@ -136,6 +136,12 @@ local function discover(driver, discovery_active, ip)
       elseif device then
         -- TODO update vendorName from label
         device:set_field(FIELDS.TPLINK_OBJECT, tplink_obj)
+        -- Remembered across restarts: the health check asks this address
+        -- directly too, so a device the broadcast can't reach is found
+        -- again even if its other remembered address was lost.
+        if device:get_field(FIELDS.LAST_IP) ~= tplink_obj.ipv4 then
+          device:set_field(FIELDS.LAST_IP, tplink_obj.ipv4, {persist = true})
+        end
         ensure_profile(device)
         if ip and tplink_obj.ipv4 == ip then
           added = true
@@ -284,8 +290,15 @@ local function device_init(driver, device)
     log.info("Looking for " .. device.label .. " at its IP Address setting " .. ip)
     discover(driver, false, ip)
   elseif device:get_field(FIELDS.TPLINK_OBJECT) == nil then
-    log.warn("No TP-Link device object found for " .. device.label .. ". Starting discovery...")
-    discover(driver, false)
+    local last = device:get_field(FIELDS.LAST_IP)
+    if last then
+      log.info("Looking for " .. device.label .. " at its last address " .. last)
+      discover(driver, false, last)
+    end
+    if device:get_field(FIELDS.TPLINK_OBJECT) == nil then
+      log.warn("No TP-Link device object found for " .. device.label .. ". Starting discovery...")
+      discover(driver, false)
+    end
   end
 
   start_poll(driver, device)
@@ -432,10 +445,20 @@ function tplink_driver:device_health_check()
       if ip then
         log.info("[" .. device.id .. "] Found offline TP-Link device, querying its IP Address setting " .. ip)
         discover(self, false, ip)
-      elseif not broadcast then
-        log.info("[" .. device.id .. "] Found offline TP-Link device, sending discovery message")
-        discover(self, false)
-        broadcast = true
+      else
+        -- Its last address first (a device on another network can only be
+        -- found there), then one broadcast for all (a device that moved on
+        -- the hub's own network). A reply only binds the device it came from.
+        local last = device:get_field(FIELDS.LAST_IP)
+        if last then
+          log.info("[" .. device.id .. "] Found offline TP-Link device, querying its last address " .. last)
+          discover(self, false, last)
+        end
+        if not broadcast and device:get_field(FIELDS.ONLINE) == false then
+          log.info("[" .. device.id .. "] Found offline TP-Link device, sending discovery message")
+          discover(self, false)
+          broadcast = true
+        end
       end
     end
   end
