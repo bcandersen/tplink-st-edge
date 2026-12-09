@@ -328,13 +328,22 @@ local function handle_refresh(driver, device, command)
   end
 end
 
+-- A preference value with blank, missing and null treated alike: a profile
+-- switch can turn a missing setting into an empty one, which isn't a change.
+local function setting(value)
+  if type(value) ~= "string" or value:match("^%s*$") or value == "null" then
+    return nil
+  end
+  return value
+end
+
 local function device_info_changed(driver, device, event, args)
   local old = args and args.old_st_store and args.old_st_store.preferences or {}
   local new = device.preferences or {}
   if old.hideAddDevice ~= new.hideAddDevice and not is_add_device(device) then
     ensure_profile(device)
   end
-  if old.ipAddress == new.ipAddress then
+  if setting(old.ipAddress) == setting(new.ipAddress) then
     return
   end
   if is_add_device(device) then
