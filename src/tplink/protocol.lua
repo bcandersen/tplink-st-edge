@@ -120,6 +120,7 @@ local function send_discovery_cmd(cmd, ip, port, timeout, callback)
   local res, err = sock:sendto(enc_cmd, target, port)
   if res == nil then
     log.info("UDP sendto err: " .. err)
+    sock:close()
     return
   else
     while true do
@@ -130,6 +131,9 @@ local function send_discovery_cmd(cmd, ip, port, timeout, callback)
       else
         local dec_data = decrypt(data, "udp")
         callback(dec_data, ip_or_err, port)
+        if ip and ip_or_err == ip then
+          break -- a direct query has its one reply: don't wait out the timeout
+        end
       end
     end
   end

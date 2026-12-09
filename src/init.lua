@@ -15,6 +15,7 @@ local ADD_DNI_PREFIX = "tplink-add-"
 local ADD_BY_IP_PROFILE = "tplink.add-by-ip.v1"
 local ADD_ANOTHER_CAP = capabilities["aboutisland47519.addAnotherDevice"]
 local APPLIED_PROFILE = "applied_profile"
+local PROFILE_REQUESTED = "profile_requested"
 
 local function is_add_device(device)
   return (device.device_network_id or ""):sub(1, #ADD_DNI_PREFIX) == ADD_DNI_PREFIX
@@ -42,18 +43,37 @@ local function profile_for(tplink_obj, hide_add)
   return base .. (hide_add and "-noadd" or "") .. ".v2"
 end
 
--- Moves a device to its current profile once its type is known.
+-- Whether the device's live profile already has the layout `want_add`
+-- calls for: the Manage section with the button, or a v2 profile without
+-- it (v1 profiles have no hideAddDevice preference).
+local function layout_matches(device, want_add)
+  local comps = device.profile and device.profile.components or {}
+  if want_add then
+    return comps.management ~= nil
+  end
+  return comps.management == nil and device.preferences ~= nil and device.preferences.hideAddDevice ~= nil
+end
+
+-- Moves a device to its current profile once its type is known. Checked
+-- against the live profile (a switch can fail or be reverted); asked for at
+-- most once per target per driver run.
 local function ensure_profile(device)
   local tplink_obj = device:get_field(FIELDS.TPLINK_OBJECT)
   if not tplink_obj then
     return
   end
-  local target = profile_for(tplink_obj, device.preferences and device.preferences.hideAddDevice)
-  if device:get_field(APPLIED_PROFILE) ~= target then
-    log.info("Switching " .. device.label .. " to profile " .. target)
-    device:try_update_metadata({profile = target})
-    device:set_field(APPLIED_PROFILE, target, {persist = true})
+  local hide = device.preferences and device.preferences.hideAddDevice
+  local target = profile_for(tplink_obj, hide)
+  if layout_matches(device, not hide) and device:get_field(APPLIED_PROFILE) == target then
+    return
   end
+  if device:get_field(PROFILE_REQUESTED) == target then
+    return
+  end
+  log.info("Switching " .. device.label .. " to profile " .. target)
+  device:try_update_metadata({profile = target})
+  device:set_field(PROFILE_REQUESTED, target)
+  device:set_field(APPLIED_PROFILE, target, {persist = true})
 end
 
 -- The optional "IP Address" preference: a valid IPv4 address, or nil. Set it
@@ -78,13 +98,17 @@ local function manual_ip(device)
       return nil
     end
   end
-  return ip
+  -- Canonical form ("192.168.004.021" -> "192.168.4.21"): it's compared
+  -- with the address a reply comes from.
+  return string.format("%d.%d.%d.%d", tonumber(a), tonumber(b), tonumber(c), tonumber(d))
 end
 
 -- `ip` (optional): query that address instead of broadcasting. Returns the
--- number of TP-Link devices that answered.
+-- number of TP-Link devices that answered, and whether a device was added or
+-- bound at that address (`ip` with discovery_active: add by IP).
 local function discover(driver, discovery_active, ip)
   local answered = 0
+  local added = false
   tplink.discovery.discover(
     5,
     function(tplink_obj)
@@ -95,6 +119,15 @@ local function discover(driver, discovery_active, ip)
       log.debug("found TP-Link device (" .. tplink_obj.alias .. ") with IP: " .. tplink_obj.ipv4)
       local device = driver.device_dni_map[tplink_obj.id]
       local configured = device and manual_ip(device)
+      local pref = device and device.preferences and device.preferences.ipAddress
+      local has_pref = type(pref) == "string" and not pref:match("^%s*$")
+      if device and ip and discovery_active and configured ~= ip and not has_pref then
+        -- Added by IP, but already a device here (e.g. found by broadcast
+        -- before it moved to another network): it remembers this address.
+        log.info("Add by IP: " .. device.label .. " is already added; it now uses " .. ip)
+        device:set_field(FIELDS.ADDED_IP, ip, {persist = true})
+        configured = ip
+      end
       if device and configured and tplink_obj.ipv4 ~= configured then
         -- A device with an IP Address setting is only used at that address.
         log.debug("Ignoring " .. device.label .. " at " .. tplink_obj.ipv4 .. "; its IP Address setting is " .. configured)
@@ -102,6 +135,9 @@ local function discover(driver, discovery_active, ip)
         -- TODO update vendorName from label
         device:set_field(FIELDS.TPLINK_OBJECT, tplink_obj)
         ensure_profile(device)
+        if ip and tplink_obj.ipv4 == ip then
+          added = true
+        end
       elseif discovery_active then
         log.info(
           "Discovered new TP-Link device - Name: " ..
@@ -130,11 +166,12 @@ local function discover(driver, discovery_active, ip)
           driver.pending_ips[tplink_obj.id] = ip
         end
         driver:try_create_device(metadata)
+        added = true
       end
     end,
     ip
   )
-  return answered
+  return answered, added
 end
 
 local function update_state(driver, device)
@@ -163,7 +200,7 @@ local function update_state(driver, device)
   end
 end
 
-local function start_poll(device)
+local function start_poll(driver, device)
   local poll_timer = device:get_field(FIELDS.POLL_TIMER)
   if poll_timer ~= nil then
     log.warn("Poll timer for " .. device.label .. " already started. Skipping...")
@@ -205,6 +242,12 @@ local function start_poll(device)
       end
     else
       log.debug("No tplink_obj found for device")
+      if online ~= false then
+        -- Not found at its address (e.g. a mistyped IP setting): shown
+        -- offline, and the health check keeps looking for it.
+        log.info("[" .. device.id .. "] Marking TP-Link device offline (not found): " .. device.label)
+        device:offline()
+      end
       device:set_field(FIELDS.ONLINE, false)
     end
   end
@@ -243,7 +286,7 @@ local function device_init(driver, device)
     discover(driver, false)
   end
 
-  start_poll(device)
+  start_poll(driver, device)
 end
 
 local function add_by_ip(driver, placeholder)
@@ -252,11 +295,14 @@ local function add_by_ip(driver, placeholder)
     return
   end
   log.info("Add by IP: looking for a TP-Link device at " .. ip)
-  if discover(driver, true, ip) > 0 then
-    log.info("Add by IP: found a TP-Link device at " .. ip .. "; removing " .. placeholder.label)
+  local answered, added = discover(driver, true, ip)
+  if added then
+    log.info("Add by IP: added the TP-Link device at " .. ip .. "; removing " .. placeholder.label)
     if type(driver.try_delete_device) == "function" then
       driver:try_delete_device(placeholder.id)
     end
+  elseif answered > 0 then
+    log.warn("Add by IP: the TP-Link device at " .. ip .. " is already added with a different IP Address setting; change that setting on its own device")
   else
     log.warn("Add by IP: no TP-Link device answered at " .. ip .. " (check the address and that UDP 9999 is allowed)")
   end
@@ -276,6 +322,12 @@ local function add_another(driver, device, command)
   })
 end
 
+local function handle_refresh(driver, device, command)
+  if is_add_device(device) then
+    log.info(device.label .. ": enter the device's IP address in Settings to add it")
+  end
+end
+
 local function device_info_changed(driver, device, event, args)
   local old = args and args.old_st_store and args.old_st_store.preferences or {}
   local new = device.preferences or {}
@@ -289,8 +341,11 @@ local function device_info_changed(driver, device, event, args)
     add_by_ip(driver, device)
     return
   end
-  -- A changed IP Address setting: forget the old address and look again.
+  -- A changed IP Address setting: forget the old address (and any address
+  -- remembered from adding by IP: blank now means automatic discovery) and
+  -- look again.
   device:set_field(FIELDS.TPLINK_OBJECT, nil)
+  device:set_field(FIELDS.ADDED_IP, nil, {persist = true})
   local ip = manual_ip(device)
   if ip then
     log.info("IP Address setting for " .. device.label .. " changed to " .. ip)
@@ -338,6 +393,9 @@ local tplink_driver =
       },
       [capabilities.colorTemperature.ID] = {
         [capabilities.colorTemperature.commands.setColorTemperature.NAME] = command_handlers.handle_set_color_temp
+      },
+      [capabilities.refresh.ID] = {
+        [capabilities.refresh.commands.refresh.NAME] = handle_refresh
       },
       [ADD_ANOTHER_CAP.ID] = {
         [ADD_ANOTHER_CAP.commands.push.NAME] = add_another

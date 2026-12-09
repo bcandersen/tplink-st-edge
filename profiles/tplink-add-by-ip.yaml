@@ -9,7 +9,7 @@ components:
 preferences:
 - name: ipAddress
   title: IP Address
-  description: Enter the IP address of a TP-Link Kasa device on a different network (VLAN) from the hub to add it. To add another, change the address.
+  description: Enter the IP address of a TP-Link Kasa device on a different network (VLAN) from the hub to add it. This temporary device is then removed; use Add another device for more.
   required: false
   preferenceType: string
   definition:
